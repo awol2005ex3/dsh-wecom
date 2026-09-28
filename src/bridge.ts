@@ -8,6 +8,8 @@ import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+// 副作用式引入：把本插件的 `wecom` source kind 注册进 MessageSourceMap
+import './source.js'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { WsClient, WecomCallbackPacket, type WecomSendTarget } from './ws.js'
 import { LRUCache } from './lru.js'
@@ -408,7 +410,13 @@ export class SessionBridge {
 
       handle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: content }],
-        source: { kind: 'plugin', plugin: 'wecom' },
+        // v4 要求 producer-owned source kind，不能再用共享的 `{ kind: 'plugin' }` 包装
+        source: {
+          kind: 'wecom',
+          chatId: target.chatid,
+          chatType: target.chatType,
+          msgId: body.msgid,
+        },
       }))
       await turn
     } catch (err: any) {
