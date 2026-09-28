@@ -27,7 +27,9 @@
     "check:rpc": "npm run build && node scripts/check-rpc.mjs",
     "check:agent": "npm run build && node scripts/check-ensure-agent.mjs",
     "check:reply": "npm run build && node scripts/check-reply.mjs",
-    "check": "npm run build && node scripts/check-rpc.mjs && node scripts/check-ensure-agent.mjs && node scripts/check-reply.mjs"
+    "check:plugin": "npm run build && node scripts/check-plugin.mjs",
+    "check:client": "npm run build && node scripts/check-client.mjs",
+    "check": "npm run build && node scripts/check-plugin.mjs && node scripts/check-client.mjs && node scripts/check-rpc.mjs && node scripts/check-ensure-agent.mjs && node scripts/check-reply.mjs"
   },
   "dsh": {
     "bundle": {

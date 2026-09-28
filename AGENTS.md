@@ -16,9 +16,9 @@
 | `src/queue.ts` | `SessionQueue` — 同 sessionId 消息严格串行，不同会话并发不阻塞。 |
 | `src/media.ts` | `MediaHandler` — 使用 Node 原生 `fetch` 下载企微媒体资源到沙箱，使用 `openAsBlob` + `FormData` 上传临时素材。**无第三方 form-data 依赖**。 |
 | `src/bridge.ts` | `SessionBridge` — 消息分发、白名单、幂等去重、会话队列、Agent 创建与事件驱动回复协调。核心桥接层。 |
-| `src/settings.ts` | `WecomSettings` + `WecomSettingsSchema`（schemastery），由 `ctx.settings.register('wecom', ..., { applies: 'live' })` 注册，改配置即热重启服务。 |
-| `src/rpc.ts` | **宿主半 RPC**：`registerRpcHandler()` 用 `connection.fetch.register()` 挂 `/api/wecom-rpc/{get,update}`，供浏览器配置面板读写设置。 |
-| `src/client.ts` | **浏览器半**（经 `scripts/wrap-client.mjs` 包成 CJS 闭包工厂）。主路径：用浏览器 slots 服务把配置面板注册进 dsh 自身设置页「设置 → 插件 → 插件配置」（`settings.plugin.item` 卡片，key=`'wecom'` 须命中宿主 `ctx.settings.register` 的命名空间；退路 `settings.section` 独立分区），面板经 React 壳组件挂载真实 DOM。slots/React 不可用时回退旧行为：侧边栏「⚙ 企微」启动器 + 浮动面板。参考实现见 `../dsh-logo-custom/src/client.ts`。 |
+| `src/settings.ts` | `WecomConfigSchema`（schemastery，**每个字段都 `.volatile()`**）即插件的 `Config`，另有 `WecomSettings`（普通值快照）与 `readWecomSettings(config)` 解包函数。dsh ≥ 0.1.7 的配置载体就是它：写入后 loader 只更新 volatile 引用并广播 `loader/volatile-update`，由 `index.ts` 据此热重启服务。 |
+| `src/rpc.ts` | **宿主半 RPC（退路通道）**：`registerRpcHandler(connection, settings, ns, warn)` 用 `connection.fetch.register()` 挂 `/api/wecom-rpc/{get,update}`；读写走宿主 `settings.describe({ redactSecrets:true })` / `settings.update(ns, patch, revision)`，陈旧 revision 冲突时自动重试一次。 |
+| `src/client.ts` | **浏览器半**（经 `scripts/wrap-client.mjs` 包成 CJS 闭包工厂）。**读写通道**择优：首选 dsh 自带 `ctx.configForms`（`get(ns).read/mutate`，走 `settings.mutate` 远程写，含 secret 脱敏与 revision），退路是自建 RPC `/api/wecom-rpc/*`。**挂载**按优先级：`settings.plugins.tab`（dsh ≥ 0.1.7「设置 → 插件 → 内置插件」的 tab，`id='wecom'`）→ `settings.plugin.item`（旧版插件配置卡片）→ `settings.section`（独立分区），都不可用时回退侧边栏「⚙ 企微」启动器 + 浮动面板。 |
 | `src/debuglog.ts` | `debugLog` / `tee` — 受 `DSH_WECOM_DEBUG` 控制的落盘诊断日志。 |
 | `lib/` | tsc 构建产物（.js + .d.ts），`package.json` 的 `files` 仅包含 `lib`。 |
 | `docs/dsh-plugin-wecom-完整方案.md` | 方案设计文档（M1–M5 分阶段验证清单、协议要点、待核对字段）。 |
@@ -31,11 +31,13 @@
 npm install                     # 安装依赖（ws / cordis / schemastery 等）
 npm run build                   # tsc -p tsconfig.json
 npm run typecheck               # tsc --noEmit
-npm run check:rpc               # 构建 + 用假 connection 驱动宿主 RPC（信封/错误/反注册）
+npm run check:plugin            # 构建 + 驱动 apply（回归：0.1.7 已无 ctx.settings.register）
+npm run check:rpc               # 构建 + 用假 connection/settings 驱动宿主 RPC（信封/冲突/反注册）
 npm run check:agent             # 构建 + 假 ctx 驱动 ensureAgent 的会话冲突分支
 npm run check:reply             # 构建 + 假 ws 驱动完整消息链路（占位帧/收尾/错误分支）
-npm run check                   # 以上三个全跑
+npm run check                   # 以上四个全跑
 npx @deepseek-ai/dsh plugin --profile web add .   # 链接进 web profile
+node scripts/migrate-legacy-settings.mjs          # 一次性：老 settings.yaml 的 wecom 段 → profile patch
 ```
 
 > **改任何源码后必须重启 host。** 插件集在 boot 时扫描并缓存。
@@ -84,6 +86,13 @@ npx @deepseek-ai/dsh plugin --profile web add .   # 链接进 web profile
    **第四个坑（收尾内容选取）：** 当一轮**没有任何文本答案**（`cleanText` 为空且 `nText===0`，典型是工具调用失败/模型中断后直接 `end`）时，`finish` 的兜底**绝不能回退成「⏳ 正在调用工具：xxx…」标记**——否则用户看到的就是「卡在工具标记上、像断了」。必须用 `finalString()` 选择器：干净终稿 > 已流式答案(buf，仅当 `nText>0`) > 明确提示（「⚠️ 已调用工具（xxx）但未返回文本结果」/「本次未生成回复内容」）。工具标记只应出现在流式进行中，绝不该成为终稿。
    **第五个坑（收尾信号唯一性，本轮根因）：`agent/assistant-stream` 的 `end` 帧【绝不能】用作回合结束信号。** 多工具循环里每次工具调用都是一次独立 attempt，harness 在 `agent-loop/src/agent.ts:474` 对**每次成功 attempt** 都 `live.settle('assistant/message', …)`——所以「只调了工具、尚无文本答案」的中间 attempt 也会发出 `committed / eventType==='assistant/message'` 的 `end` 帧（因此旧的 `eventType !== 'assistant/message'` 判断根本挡不住它）。在此收尾就会**在模型还在执行/准备下一个工具时提前切断**，并按 `finalContent` 判空误报「⚠️ 已调用工具但未返回文本结果」，同时丢掉后续 attempt 产出的真实答案——表现就是「报警告，但 dsh 会话其实还在继续」。**唯一可靠的回合终点是 `session/event` 的 `turn/end`**（在 `agent.ts` 外层 `turn()` 的 `finally`，整段工具循环跑完之后才 append，每个逻辑回合仅一次）。正确分层：`onAgentStream` 只转发增量（`if (frame.type !== 'chunk') return`，`start`/`end` 一律不收尾）；收尾全部交给 `onSessionEvent` 的 `turn/end`（`reason.kind==='error'` → 错误文案；非 error → `finalString`），再由 `settleTurn` 按耗时决定原地 `finish` 还是 `aibot_send_msg` 主动推送（耗时 ≥ `LONG_TASK_MS` 走后者，外加 `HARD_TIMEOUT_MS` 兜底应对 agent 卡死）。
 
+14. **插件配置 = `Config` schema + profile 条目 config（dsh ≥ 0.1.7），不再有 `ctx.settings.register()`。** 
+    - **schema**：`src/settings.ts` 的 `WecomConfigSchema`（即 `index.ts` 导出的 `Config`），**每个字段都要 `.volatile()`**——只有 volatile 字段才进设置页表单、才被允许热改；`secret` 必须 `.role('secret')`（宿主 `describe` 才会脱敏，面板据此判断「是否已配置」）。
+    - **读值**：`apply(ctx, config)` 里的字段是**稳定引用**（`Volatile<T>`，靠 `get()` 取现值），一律经 `readWecomSettings(config)` 解包成普通值；**绝不在 apply 时把配置值缓存起来**（引用不变、值在变）。
+    - **热响应**：挂 `ctx.on('loader/volatile-update', ...)` → 重读 → `startServices(...)`。loader 的 `_commitVolatile` 只把新值提交进运行中的引用、不重挂插件；若改动被判定为「普通配置变更」则整体重挂，apply 重新执行，两条路径都覆盖。
+    - **面板写入**：浏览器半首选 `ctx.configForms.get(ns).mutate(ops, revision)`（远端 `settings.mutate`，自带脱敏与乐观并发）；退路 RPC 走 `settings.describe` / `settings.update`。两者都会持久化到 profile 的 `cordis.patch.yml`。
+    - **命名空间 = profile 条目 id**（`ctx.fiber.entry?.options?.id`，本插件是 `wecom`），必须与面板 `settings.plugins.tab` 的 `id` 一致，否则 `describe` 查不到自己的表单。
+
 ---
 
 ## API 契约速查
@@ -99,7 +108,7 @@ export const inject = ['agents', 'agentPresets', 'agentDefaultModel', 'sandboxPo
 - `agentDefaultModel`（`ctx.agentDefaultModel`，类型容缺）：`currentSelection()` → `{ provider, model }`
 - `sandboxPolicy`（`ctx.sandboxPolicy`，类型容缺）：`resolve({ session?, mode? }).workspaceRoot` → 沙箱工作目录
 - `logger`（cordis 内置，**不注入**）：`ctx.logger('wecom')` → 带 scope 的 Logger
-- `settings`（`ctx.settings`）：`register(name, schema, { applies })` → `SettingsScope`（`get()` / `update(patch)` / `watch(cb)`）
+- `settings`（`ctx.settings`，dsh ≥ 0.1.7 的 `SettingsForms`）：`describe({ redactSecrets: true })` → `SettingsDescriptor[]`（`ns` / `value` / `revision` / `secrets[]`），`update(ns, patch, expectedRevision?)` → `Promise<void>`。**没有** `register` / `watch`（0.1.7 删除），插件自己不再注册命名空间——命名空间就是 profile 条目 id（`ctx.fiber.entry.options.id`）
 - `connection`（`ctx.get('connection')`）：只用到 `fetch.register(route)`，见约定 9
 
 ### Agent 创建与回合驱动
@@ -263,6 +272,8 @@ const mediaId = await media.upload(filePath, 'image' | 'file')
 10. **`logger` 不能放进 `inject`**：报 `dsh-plugin-wecom: pending (waiting for service: logger)`，整个 profile 启动失败（`1 entry did not activate`）。`logger` 是 cordis 内置属性而非 service provider，直接 `ctx.logger('wecom')`。
 
 11. **Schema 必填字段未配置会拖垮整个 profile**：`botId`/`secret` 加 `.required()` 后，未配置时 loader 报 `invalid config: $.botId missing required value`，`dsh web` 起不来。对策：bundle patch 的 insert 提供空串占位 `config: { botId: '', secret: '' }`（schemastery required 只拒绝 undefined，空串通过），`apply()` 开头检测 `!config.botId || !config.secret` 则打印警告并 `return`（不启动 ws），用户到控制台填真值后保存即热重载接入。
+
+12. **dsh 0.1.7 删除了 `ctx.settings.register()`**：旧写法 `ctx.settings.register('wecom', schema, { applies: 'live' })` 直接抛 `TypeError: ctx.settings.register is not a function` → `dsh: warning: 1 entry did not activate`，插件整体不加载（2026-09-28 实测）。迁移要点见约定 14；`npm run check:plugin` 用「访问 `ctx.settings` 即抛错」的假 ctx 守住这条回归。**附带影响**：老 `~/.dsh/settings.yaml` 里的 wecom 段无法被 harness 自动导入（插件那时还没有 Config 字段，段落只留在 `settings.yaml.imported`），要 `node scripts/migrate-legacy-settings.mjs` 搬进 profile patch（幂等、只打字段名不回显 secret）。
 
 ---
 

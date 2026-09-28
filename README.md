@@ -13,7 +13,7 @@ DeepSeek Harness（dsh）企业微信智能机器人插件。通过企微"智能
 | 幂等去重 | M3：msgid LRU 去重 + 会话串行队列 | 已实现 |
 | 多媒体 | M4：图片/文件/语音下载到沙箱 + 临时素材上传 | 已实现 |
 | 事件 | M5：进入会话欢迎语 + 点赞/点踩审计日志 | 已实现 |
-| 配置面板 | M6：浏览器端「⚙ 企微」面板，`connection.fetch` 精确路由读写设置 | 已实现 |
+| 配置面板 | M6：设置页内嵌面板（首选 dsh `configForms`，退路 `connection.fetch` 精确路由） | 已实现 |
 
 ### 回复模式
 
@@ -43,24 +43,33 @@ npx @deepseek-ai/dsh plugin --profile web add /path/to/dsh-plugin-wecom
 
 ## 快速启动（控制台配置）
 
-安装后，打开 DSH 控制台 → 插件 → wecom → 配置：
+安装后，打开 DSH 控制台 → **设置 → 插件 → 内置插件 → 企微机器人**：
 
 1. **botId**：企微智能机器人 Bot ID（API 模式 → 长连接页面获取）。
 2. **secret**：Bot Secret（仅创建时显示一次，`role('secret')` 脱敏存储）。
 3. **preset**：Agent 使用的 DSH preset 名称（默认 `standard`）。
 4. **replyMode**：`markdown` 或 `stream`（默认 `stream`）。
 
-另外，浏览器端会挂一个「⚙ 企微」入口（侧边栏 footer，缺失时回退为浮动按钮），
-可在页面内直接读写上述配置，无需重启 host。
+保存后配置写进 profile 的 `cordis.patch.yml`，宿主以 **volatile 热更新**方式生效
+（不重挂插件，长连接自动重启），无需重启 host。旧版（≤ 0.1.6）控制台里的配置需要
+一次性搬运：
 
-### 配置面板的 RPC 通道（harness 0.1.5+）
+```bash
+node scripts/migrate-legacy-settings.mjs   # ~/.dsh/settings.yaml 的 wecom 段 → profile patch
+```
 
-宿主端通过 `connection.fetch.register()` 注册两条 **exact** 路由：
+设置页插槽不可用时，浏览器端会挂一个「⚙ 企微」入口（侧边栏 footer，缺失时回退为浮动按钮）。
+
+### 配置通道：`configForms`（首选）与 RPC（退路）
+
+面板读写优先走 dsh 自带的配置表单服务 `ctx.configForms`（与其它内置设置页同一条通道，
+含 secret 脱敏、revision 乐观并发、落盘校验）；拿不到该服务时才退到插件自己的两条
+**exact** 路由（宿主端用 `connection.fetch.register()` 注册）：
 
 | 路径 | 方法 | 作用 |
 | --- | --- | --- |
-| `/api/wecom-rpc/get` | POST | 读取当前配置（`secret` 回传 `***` 占位） |
-| `/api/wecom-rpc/update` | POST | 写入配置补丁（patch 语义，未提供的字段保持原值） |
+| `/api/wecom-rpc/get` | POST | 读取当前配置（`secret` 回传 `***` 占位 + `revision`） |
+| `/api/wecom-rpc/update` | POST | 写入配置补丁（patch 语义，未提供的字段保持原值；陈旧 revision 自动重试一次） |
 
 > ⚠ **不要用 `connection.rpc.handle()`**：0.1.5 起它在内部访问 `owner.webServer`，
 > 而 connection 插件的 fiber 不再 inject `webServer`，cordis 4 会抛
