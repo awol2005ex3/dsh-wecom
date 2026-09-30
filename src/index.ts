@@ -1,7 +1,6 @@
 // @dsh-version 0.1.7-rc.2
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
-import type {} from '@deepseek-ai/dsh-agent-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 
 import { WsClient } from './ws.js'
