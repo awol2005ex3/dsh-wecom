@@ -10,3 +10,4 @@ lib/
 .agents
 .merkle-snapshot.json
 .arts
+.openidea
